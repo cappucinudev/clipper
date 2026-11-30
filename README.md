@@ -5,6 +5,9 @@ Small Windows app to trim videos, shrink them to a target size, and make GIFs.
 - **Video:** fit a size (8, 10, 25, 50, 100 MB or custom; two-pass x264 so it lands under the size),
   best quality (CRF), or trim only (no re-encode, instant). Resolution "Auto" picks a height that suits the bitrate.
 - **GIF:** width, fps, colors, speed, dither, loop, boomerang. Uses ffmpeg palettegen/paletteuse.
+- **X / Twitter:** paste a post link (`Ctrl+V` anywhere, or the box at the top). Pick "Save video" for the
+  best-quality MP4, or "Make GIF" to turn it into a real GIF with the GIF settings. Works for public posts,
+  no login. Saves to your remembered folder, else Downloads.
 - **Trim:** drag the handles, press `I` / `O` at the playhead, or type times. `Space` play, `P` play selection,
   `←`/`→` step 1 s (`Shift` for one frame), `Enter` export, `Ctrl+O` open.
 - **Saving:** goes next to the original video. Pick another folder with "Change…" and Clipper remembers it

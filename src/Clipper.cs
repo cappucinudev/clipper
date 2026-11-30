@@ -175,6 +175,8 @@ static class App
                     {
                         ffmpeg = Ffmpeg != null,
                         videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
+                        downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
+                        temp = TempDir,
                         settings = File.Exists(SettingsFile) ? File.ReadAllText(SettingsFile) : "{}"
                     });
                     return;
@@ -264,6 +266,19 @@ static class App
                     SendJson(res, new { ok = true });
                     return;
                 case "/api/launch": Process.Start(q["path"]); SendJson(res, new { ok = true }); return;
+                case "/api/x":
+                    {
+                        // Public tweet data from X's embed endpoint. No login, no API key.
+                        long id;
+                        if (!long.TryParse(q["id"], out id)) throw new Exception("Not a tweet link");
+                        var u = "https://cdn.syndication.twimg.com/tweet-result?id=" + id + "&lang=en&token=" + Uri.EscapeDataString(q["token"] ?? "a");
+                        string body;
+                        try { using (var wc = Web()) body = wc.DownloadString(u); }
+                        catch (WebException) { throw new Exception("Couldn't load that post. It may be private, deleted, or age-restricted."); }
+                        SendBytes(res, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(body));
+                        return;
+                    }
+                case "/api/fetch": Fetch(Body(req)); SendJson(res, new { ok = true }); return;
             }
             res.StatusCode = 404; res.Close();
         }
@@ -529,6 +544,64 @@ static class App
             {
                 try { File.Delete(output); } catch { }
                 lock (Gate) { JobState = "error"; JobError = e.Message; Job = null; }
+            }
+        }) { IsBackground = true }.Start();
+    }
+
+    static WebClient Web()
+    {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+        var wc = new WebClient { Encoding = Encoding.UTF8 };
+        wc.Headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+        return wc;
+    }
+
+    // Body: { url: "https://video.twimg.com/...", output: "path" }. Progress uses the job fields, in bytes.
+    static void Fetch(string body)
+    {
+        var spec = Json.Deserialize<Dictionary<string, object>>(body);
+        var url = new Uri((string)spec["url"]);
+        if (url.Scheme != "https" || !(url.Host == "video.twimg.com" || url.Host == "pbs.twimg.com"))
+            throw new Exception("Only X media links can be downloaded");
+        string output = (string)spec["output"];
+        lock (Gate)
+        {
+            if (JobState == "running") throw new Exception("Busy");
+            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = 0; JobCancel = false;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(output));
+        new Thread(() =>
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                var rq = (HttpWebRequest)WebRequest.Create(url);
+                rq.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+                using (var rs = rq.GetResponse())
+                using (var s = rs.GetResponseStream())
+                using (var o = File.Create(output))
+                {
+                    JobTotal = rs.ContentLength > 0 ? rs.ContentLength : 0;
+                    var buf = new byte[1 << 16];
+                    int n;
+                    while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        if (JobCancel) throw new OperationCanceledException();
+                        o.Write(buf, 0, n);
+                        JobDone += n;
+                    }
+                }
+                lock (Gate) { JobTotal = JobDone; JobState = "done"; }
+            }
+            catch (OperationCanceledException)
+            {
+                try { File.Delete(output); } catch { }
+                lock (Gate) JobState = "cancelled";
+            }
+            catch (Exception e)
+            {
+                try { File.Delete(output); } catch { }
+                lock (Gate) { JobState = "error"; JobError = "Download failed: " + e.Message; }
             }
         }) { IsBackground = true }.Start();
     }

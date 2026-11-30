@@ -92,6 +92,18 @@
   #result { display: none; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; gap: 8px; flex-direction: column; }
   #result .ok { color: var(--ok); font-weight: 600; word-break: break-all; }
   #result .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  #xForm { display: flex; gap: 6px; }
+  #xUrl { width: 270px; }
+  #xDlg { position: fixed; inset: 0; background: #000a; display: none; place-items: center; z-index: 10; }
+  #xDlg .card { width: min(560px, 92vw); max-height: 86vh; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  #xDlg h3 { margin: 0 0 4px; font-size: 15px; }
+  #xDlg .who { color: var(--muted); margin-bottom: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .xItem { display: flex; gap: 12px; align-items: center; padding: 10px; border: 1px solid var(--line); border-radius: 10px; margin-top: 8px; background: var(--panel2); }
+  .xItem img { width: 120px; height: 68px; object-fit: cover; border-radius: 6px; background: #000; flex: none; }
+  .xItem .meta { flex: 1; min-width: 0; }
+  .xItem .meta b { display: block; }
+  .xItem .meta span { color: var(--muted); font-size: 12px; }
+  .xItem .acts { display: flex; flex-direction: column; gap: 6px; }
   #banner { display: none; background: #ff6b6b1a; color: var(--bad); padding: 8px 16px; border-bottom: 1px solid #ff6b6b44; }
   .hide { display: none !important; }
 </style>
@@ -101,6 +113,7 @@
 <header>
   <img class="logo" src="/icon.png" alt=""><b>Clipper</b>
   <span id="fileName"></span>
+  <form id="xForm"><input type="text" id="xUrl" placeholder="Paste an X / Twitter link" spellcheck="false"><button id="xGo">Get</button></form>
   <button id="openBtn" title="Ctrl+O">Open video</button>
 </header>
 
@@ -110,7 +123,7 @@
       <div>
         <div class="bigicon">🎬</div>
         <h2>Drop a video here</h2>
-        <p>or click to browse. Trim it, shrink it, or turn it into a GIF.</p>
+        <p>or click to browse. Trim it, shrink it, or turn it into a GIF.<br>Got an X / Twitter link? Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere.</p>
         <button class="primary">Open video</button>
       </div>
     </div>
@@ -279,6 +292,18 @@
   </aside>
 </main>
 
+<div id="xDlg">
+  <div class="card">
+    <h3>Download from X</h3>
+    <div class="who" id="xWho"></div>
+    <div id="xList"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px">
+      <span class="note" id="xWhere"></span>
+      <button class="ghost" id="xClose">Close</button>
+    </div>
+  </div>
+</div>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -329,7 +354,7 @@ function parseTime(str) {
 }
 function rate(r) { const [a, b] = String(r || '0/1').split('/').map(Number); return b ? a / b : a; }
 
-async function load(path, temp) {
+async function load(path, temp, fromX) {
   setStatus('Reading video…');
   let info;
   try { info = await api('/api/probe', { path }); } catch (e) { return setStatus(e.message, true); }
@@ -346,7 +371,7 @@ async function load(path, temp) {
     path, temp, name: basename(path), dir: dirname(path), size: info.size,
     dur: +(p.format || {}).duration || +v.duration || 0, w, h,
     fps: rate(v.avg_frame_rate) || rate(v.r_frame_rate) || 30,
-    audio: streams.some(s => s.codec_type === 'audio'),
+    audio: streams.some(s => s.codec_type === 'audio'), fromX: !!fromX,
   };
   inT = 0; outT = src.dur; nameEdited = false;
   if (!temp) { S.openDir = src.dir; persist(); }
@@ -359,7 +384,7 @@ async function load(path, temp) {
   vid.style.display = '';
   vid.src = '/media?' + new URLSearchParams({ t: TOKEN, path });
   $('result').style.display = 'none';
-  setStatus(temp && !S.saveDir ? "Couldn't find where the dropped file lives, so it saves to your Videos folder." : '');
+  setStatus(temp && !fromX && !S.saveDir ? "Couldn't find where the dropped file lives, so it saves to your Videos folder." : '');
   renderTrim(); render(); renderHead();
 }
 
@@ -614,6 +639,7 @@ function render() {
 // Default is the original video's folder. Picking another folder is remembered until "Video's folder" is clicked.
 function outDir() {
   if (S.saveDir) return S.saveDir;
+  if (src && src.fromX) return downloadsDir;
   if (src && !src.temp) return src.dir;
   return videosDir;
 }
@@ -642,7 +668,7 @@ function setStatus(msg, bad, soft) {
 }
 function lock(on) {
   busy = on;
-  document.querySelectorAll('#opts button, #opts input, .tabs button, #changeDir, #followBtn, #openBtn, #outName, #setIn, #setOut, #resetTrim, #inTime, #outTime')
+  document.querySelectorAll('#opts button, #opts input, .tabs button, #changeDir, #followBtn, #openBtn, #xUrl, #xGo, #outName, #setIn, #setOut, #resetTrim, #inTime, #outTime')
     .forEach(el => el.disabled = on);
   $('exportBtn').textContent = on ? 'Cancel' : 'Export';
   $('exportBtn').disabled = false;
@@ -699,11 +725,96 @@ $('revealBtn').onclick = () => api('/api/reveal', { path: lastOut });
 $('launchBtn').onclick = () => api('/api/launch', { path: lastOut });
 $('reopenBtn').onclick = () => load(lastOut, false);
 
+// ---------- X / Twitter download ----------
+// Saves to your remembered folder if you picked one, else Downloads.
+let downloadsDir = '', tempDir = '', xPost = null;
+const X_RE = /(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)\/(?:[^/]+|i(?:\/web)?)\/status(?:es)?\/(\d+)/i;
+const xDir = () => S.saveDir || downloadsDir;
+// Same token X's own embed code sends.
+const xToken = id => ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+
+async function xLookup(text) {
+  const m = String(text).match(X_RE) || String(text).trim().match(/^(\d{8,20})$/);
+  if (!m) return setStatus("That isn't an X / Twitter post link.", true);
+  if (busy) return;
+  const id = m[1];
+  setStatus('Looking up the post…');
+  let post;
+  try { post = await api('/api/x', { id, token: xToken(id) }); }
+  catch (e) { return setStatus(e.message, true); }
+  if (!post || post.__typename === 'TweetTombstone' || !post.id_str) return setStatus("Couldn't load that post. It may be private, deleted, or age-restricted.", true);
+  const media = (post.mediaDetails || []).filter(d => d.type === 'video' || d.type === 'animated_gif');
+  const q = post.quoted_tweet;
+  if (!media.length && q) (q.mediaDetails || []).filter(d => d.type === 'video' || d.type === 'animated_gif').forEach(d => media.push(d));
+  if (!media.length) return setStatus('No video or GIF in that post.', true);
+  setStatus('');
+  xPost = { id, user: (post.user || {}).screen_name || 'x', media };
+  $('xWho').textContent = '@' + xPost.user + (post.text ? ' · ' + post.text.replace(/https:\/\/t\.co\/\S+/g, '').trim() : '');
+  $('xWhere').textContent = 'Saves to ' + xDir();
+  $('xList').innerHTML = '';
+  media.forEach((d, i) => {
+    const best = (d.video_info.variants || []).filter(v => v.content_type === 'video/mp4').sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    if (!best) return;
+    const o = d.original_info || {};
+    const secs = (d.video_info.duration_millis || 0) / 1000;
+    const row = document.createElement('div');
+    row.className = 'xItem';
+    row.innerHTML = `<img alt=""><div class="meta"><b></b><span></span></div>
+      <div class="acts"><button class="primary" data-k="mp4">Save video</button><button data-k="gif">Make GIF</button></div>`;
+    row.querySelector('img').src = d.media_url_https || '';
+    row.querySelector('b').textContent = d.type === 'animated_gif' ? 'GIF' : 'Video' + (media.length > 1 ? ' ' + (i + 1) : '');
+    row.querySelector('span').textContent = [o.width && `${o.width}×${o.height}`, secs && fmt(secs, false)].filter(Boolean).join(' · ');
+    row.querySelectorAll('button').forEach(b => b.onclick = () => xDownload(best.url, i, b.dataset.k));
+    $('xList').append(row);
+  });
+  $('xDlg').style.display = 'grid';
+}
+
+async function xDownload(url, i, kind) {
+  $('xDlg').style.display = 'none';
+  const name = `${xPost.user}-${xPost.id}` + (xPost.media.length > 1 ? `-${i + 1}` : '');
+  // "Make GIF" keeps the MP4 in temp; only the GIF lands in your folder.
+  const target = (await api('/api/unique', { path: (kind === 'gif' ? tempDir : xDir()) + '\\' + name + '.mp4' })).path;
+  try { await api('/api/fetch', null, JSON.stringify({ url, output: target })); }
+  catch (e) { return setStatus(e.message, true); }
+  lock(true);
+  $('result').style.display = 'none';
+  let r;
+  for (;;) {
+    try { r = await api('/api/progress'); } catch { r = { state: 'running', done: 0, total: 0 }; }
+    $('prog').firstElementChild.style.width = (r.total ? r.done / r.total * 100 : 0).toFixed(1) + '%';
+    if (r.state !== 'running') break;
+    setStatus(`Downloading… ${mb(r.done)}` + (r.total ? ` of ${mb(r.total)}` : ''));
+    await new Promise(res => setTimeout(res, 400));
+  }
+  lock(false);
+  if (r.state !== 'done') { setStatus(r.state === 'cancelled' ? 'Cancelled.' : r.error, r.state === 'error'); return render(); }
+  await load(target, kind === 'gif', true);
+  if (kind === 'gif') { S.mode = 'gif'; persist(); render(); exportIt(); }
+  else {
+    lastOut = target;
+    $('resultText').textContent = `✓ Saved ${basename(target)} · ${mb(r.size)}`;
+    $('result').style.display = 'flex';
+  }
+}
+
+$('xForm').onsubmit = e => { e.preventDefault(); xLookup($('xUrl').value); };
+$('xClose').onclick = () => { $('xDlg').style.display = 'none'; };
+$('xDlg').onclick = e => { if (e.target.id === 'xDlg') $('xDlg').style.display = 'none'; };
+addEventListener('paste', e => {
+  if (e.target.tagName === 'INPUT' && e.target.id !== 'xUrl') return;
+  const t = e.clipboardData.getData('text');
+  if (X_RE.test(t)) { e.preventDefault(); $('xUrl').value = t.trim(); xLookup(t); }
+});
+addEventListener('keydown', e => { if (e.key === 'Escape') $('xDlg').style.display = 'none'; });
+
 // ---------- Start ----------
 (async () => {
   const init = await api('/api/init');
   hasFfmpeg = init.ffmpeg;
   videosDir = init.videos;
+  downloadsDir = init.downloads;
+  tempDir = init.temp;
   if (!hasFfmpeg) $('banner').style.display = 'block';
   try { S = { ...DEFAULTS, ...JSON.parse(init.settings || '{}') }; } catch {}
   render();
