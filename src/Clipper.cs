@@ -76,14 +76,13 @@ static class App
         {
             while (true)
             {
-                try { var c = listener.GetContext(); ThreadPool.QueueUserWorkItem(_ => Handle(c)); }
+                try { var c = listener.GetContext(); new Thread(() => Handle(c)) { IsBackground = true }.Start(); }
                 catch { break; }
             }
         }) { IsBackground = true }.Start();
 
         string url = "http://localhost:" + Port + "/?t=" + Token;
         string edge = FindEdge();
-        DateTime started = DateTime.Now;
         if (edge != null)
         {
             string profile = Path.Combine(DataDir, "window");
@@ -93,12 +92,17 @@ static class App
                 "--disable-background-networking --disable-component-update --disable-default-apps " +
                 "--renderer-process-limit=1 --disable-features=Translate,msEdgeSidebarV2,msShoppingExp,msEdgeCollections,EdgeCollections,AutofillServerCommunication"));
             Edge.WaitForExit();
+            // Edge may hand the window to an Edge process that was already running with this profile,
+            // so the one we started exits at once. Stay up while any Edge process uses Clipper's profile.
+            Thread.Sleep(3000);
+            while (WindowPids().Count > 0 || (DateTime.Now - LastPing).TotalSeconds < 20) Thread.Sleep(4000);
         }
-        else Process.Start(url);
-
-        // If Edge handed the window to another process, stay up while the page keeps pinging.
-        if (edge == null || (DateTime.Now - started).TotalSeconds < 5)
-            while ((DateTime.Now - LastPing).TotalSeconds < 35) Thread.Sleep(5000);
+        else
+        {
+            // No Edge: the default browser shows the page. Background tabs ping as slowly as once a minute.
+            Process.Start(url);
+            while ((DateTime.Now - LastPing).TotalSeconds < 150) Thread.Sleep(5000);
+        }
 
         KillJob();
         try { File.Delete(PortFile); } catch { }
@@ -111,7 +115,19 @@ static class App
         {
             var l = new HttpListener();
             l.Prefixes.Add("http://localhost:" + p + "/");
-            try { l.Start(); Port = p; return l; }
+            try
+            {
+                l.IgnoreWriteExceptions = true;
+                l.Start();
+                try
+                {
+                    l.TimeoutManager.IdleConnection = TimeSpan.FromSeconds(20);
+                    l.TimeoutManager.MinSendBytesPerSecond = 4096;
+                }
+                catch { }
+                Port = p;
+                return l;
+            }
             catch { l.Close(); }
         }
         throw new Exception("No free port");
@@ -364,6 +380,8 @@ static class App
                 var parts = range.Substring(6).Split('-');
                 if (parts[0] != "") start = long.Parse(parts[0]);
                 if (parts.Length > 1 && parts[1] != "") end = Math.Min(long.Parse(parts[1]), len - 1);
+                end = Math.Min(end, start + (4L << 20) - 1);
+                if (start >= len) { res.StatusCode = 416; res.Headers["Content-Range"] = "bytes */" + len; res.Close(); return; }
                 res.StatusCode = 206;
                 res.Headers["Content-Range"] = "bytes " + start + "-" + end + "/" + len;
             }
@@ -455,16 +473,35 @@ static class App
         return f;
     }
 
+    // Ids of the Edge processes running Clipper's own window profile.
+    static List<int> WindowPids()
+    {
+        var ids = new List<int>();
+        try
+        {
+            using (var s = new System.Management.ManagementObjectSearcher(
+                "SELECT ProcessId FROM Win32_Process WHERE Name='msedge.exe' AND CommandLine LIKE '%Clipper\\\\window%'"))
+                foreach (System.Management.ManagementObject o in s.Get())
+                    using (o) ids.Add(Convert.ToInt32(o["ProcessId"]));
+        }
+        catch { ids.Add(-1); } // If WMI fails, assume the window is still open.
+        return ids;
+    }
+
     static void FocusWindow()
     {
         try
         {
-            if (Edge == null) return;
-            Edge.Refresh();
-            var h = Edge.MainWindowHandle;
-            if (h == IntPtr.Zero) return;
-            if (IsIconic(h)) ShowWindow(h, 9);
-            SetForegroundWindow(h);
+            foreach (var id in WindowPids())
+            {
+                if (id <= 0) continue;
+                IntPtr h;
+                using (var p = Process.GetProcessById(id)) h = p.MainWindowHandle;
+                if (h == IntPtr.Zero) continue;
+                if (IsIconic(h)) ShowWindow(h, 9);
+                SetForegroundWindow(h);
+                return;
+            }
         }
         catch { }
     }
@@ -490,16 +527,20 @@ static class App
 
     static string RunCapture(string exe, string[] args)
     {
-        var p = Process.Start(new ProcessStartInfo(exe, Join(args))
+        if (exe == null) throw new Exception("ffmpeg not found");
+        using (var p = Process.Start(new ProcessStartInfo(exe, Join(args))
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8
-        });
-        p.ErrorDataReceived += (s, e) => { };
-        p.BeginErrorReadLine();
-        var o = p.StandardOutput.ReadToEnd();
-        p.WaitForExit();
-        return o;
+        }))
+        {
+            p.ErrorDataReceived += (s, e) => { };
+            p.BeginErrorReadLine();
+            var read = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(120000)) { try { p.Kill(); } catch { } throw new Exception("Timed out"); }
+            p.WaitForExit();
+            return read.Result;
+        }
     }
 
     // Body: { passes: [[args...], ...], output: "path", total: seconds-per-pass }
@@ -513,9 +554,14 @@ static class App
         lock (Gate)
         {
             if (JobState == "running") throw new Exception("Already exporting");
-            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = total * passes.Count; JobCancel = false;
+            if (JobState == "running") throw new Exception("Already exporting");
         }
         Directory.CreateDirectory(Path.GetDirectoryName(output));
+        lock (Gate)
+        {
+            if (JobState == "running") throw new Exception("Already exporting");
+            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = total * passes.Count; JobCancel = false;
+        }
         new Thread(() =>
         {
             var tail = new Queue<string>();
@@ -550,8 +596,11 @@ static class App
                     p.BeginErrorReadLine();
                     p.BeginOutputReadLine();
                     p.WaitForExit();
+                    int code = p.ExitCode;
+                    p.Dispose();
+                    lock (Gate) Job = null;
                     if (JobCancel) throw new OperationCanceledException();
-                    if (p.ExitCode != 0)
+                    if (code != 0)
                     {
                         lock (tail) throw new Exception(string.Join("\n", tail.Where(l => !l.StartsWith("  ")).ToArray()));
                     }
@@ -590,9 +639,14 @@ static class App
         lock (Gate)
         {
             if (JobState == "running") throw new Exception("Busy");
-            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = 0; JobCancel = false;
+            if (JobState == "running") throw new Exception("Busy");
         }
         Directory.CreateDirectory(Path.GetDirectoryName(output));
+        lock (Gate)
+        {
+            if (JobState == "running") throw new Exception("Busy");
+            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = 0; JobCancel = false;
+        }
         new Thread(() =>
         {
             try
@@ -648,9 +702,14 @@ static class App
         lock (Gate)
         {
             if (JobState == "running") throw new Exception("Busy");
-            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = 0; JobCancel = false;
+            if (JobState == "running") throw new Exception("Busy");
         }
         Directory.CreateDirectory(Path.GetDirectoryName(output));
+        lock (Gate)
+        {
+            if (JobState == "running") throw new Exception("Busy");
+            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = 0; JobCancel = false;
+        }
         var a = YtArgs();
         a.AddRange(new[] {
             "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1]/bv*[height<=1080]+ba/b",
@@ -695,8 +754,11 @@ static class App
                 p.BeginOutputReadLine();
                 p.BeginErrorReadLine();
                 p.WaitForExit();
+                int code = p.ExitCode;
+                p.Dispose();
+                lock (Gate) Job = null;
                 if (JobCancel) throw new OperationCanceledException();
-                if (p.ExitCode != 0 || !File.Exists(output))
+                if (code != 0 || !File.Exists(output))
                     lock (tail) throw new Exception(string.Join("\n", tail.Where(l => l.Contains("ERROR")).DefaultIfEmpty(tail.LastOrDefault() ?? "unknown error").ToArray()));
                 lock (Gate) { JobTotal = JobDone; JobState = "done"; Job = null; }
             }

@@ -35,7 +35,7 @@ $w.Close()
 
 & $csc /nologo /target:winexe /optimize+ /out:"$out\Clipper.exe" /win32icon:"$ico" `
   /resource:"$root\ui\index.html,index.html" /resource:"$root\assets\icon.png,icon.png" `
-  /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+  /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll `
   "$root\src\Clipper.cs"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Remove-Item $ico

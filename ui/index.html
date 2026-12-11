@@ -310,11 +310,20 @@ const $ = id => document.getElementById(id);
 const TOKEN = new URLSearchParams(location.search).get('t') || '';
 const vid = $('vid');
 
+const SLOW = { '/api/open': 0, '/api/saveas': 0, '/api/upload': 0, '/api/linkinfo': 150000, '/api/probe': 130000, '/api/locate': 60000 };
 async function api(path, params, body) {
   const qs = new URLSearchParams(params || {});
-  const r = await fetch(path + (qs.toString() ? '?' + qs : ''), {
-    method: body === undefined ? 'GET' : 'POST', headers: { 'X-Token': TOKEN }, body,
-  });
+  const ms = path in SLOW ? SLOW[path] : 20000;
+  const ctl = new AbortController();
+  const timer = ms ? setTimeout(() => ctl.abort(), ms) : 0;
+  let r;
+  try {
+    r = await fetch(path + (qs.toString() ? '?' + qs : ''), {
+      method: body === undefined ? 'GET' : 'POST', headers: { 'X-Token': TOKEN }, body, signal: ctl.signal, cache: 'no-store',
+    });
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? 'Clipper took too long to answer. Try again.' : "Can't reach Clipper. Close the window and open Clipper again.");
+  } finally { clearTimeout(timer); }
   if (!r.ok) throw new Error(await r.text() || r.statusText);
   return r.json();
 }
@@ -354,6 +363,13 @@ function parseTime(str) {
 }
 function rate(r) { const [a, b] = String(r || '0/1').split('/').map(Number); return b ? a / b : a; }
 
+function releaseVideo() {
+  vid.pause();
+  stopAtOut = false;
+  vid.removeAttribute('src');
+  vid.load();
+}
+
 async function load(path, temp, fromX) {
   setStatus('Reading video…');
   let info;
@@ -382,6 +398,7 @@ async function load(path, temp, fromX) {
   $('fileName').textContent = `${src.name}  ·  ${src.w}×${src.h}  ·  ${Math.round(src.fps)} fps  ·  ${fmt(src.dur, false)}  ·  ${mb(src.size)}`;
   $('noPreview').style.display = 'none';
   vid.style.display = '';
+  releaseVideo();
   vid.src = '/media?' + new URLSearchParams({ t: TOKEN, path });
   $('result').style.display = 'none';
   setStatus(temp && !fromX && !S.saveDir ? "Couldn't find where the dropped file lives, so it saves to your Videos folder." : '');
@@ -677,6 +694,16 @@ function lock(on) {
   $('prog').firstElementChild.style.width = '0';
 }
 
+// Reads job progress. After ~15 s of no answer it reports an error, so the app unlocks instead of waiting forever.
+let progressFails = 0;
+async function progress() {
+  try { const r = await api('/api/progress'); progressFails = 0; return r; }
+  catch (e) {
+    if (++progressFails >= 30) { progressFails = 0; return { state: 'error', error: e.message, done: 0, total: 0 }; }
+    return { state: 'running', done: 0, total: 0 };
+  }
+}
+
 async function exportIt() {
   if (busy) { await api('/api/cancel', null, ''); return; }
   if (!src) return;
@@ -685,18 +712,19 @@ async function exportIt() {
   const name = ($('outName').value.trim() || stem(src.name)).replace(/[<>:"/\\|?*]/g, '_');
   let target = outDir() + '\\' + name + p.ext;
   if (target.toLowerCase() === src.path.toLowerCase()) target = outDir() + '\\' + name + '-new' + p.ext;
-  target = (await api('/api/unique', { path: target })).path;
+  try { target = (await api('/api/unique', { path: target })).path; }
+  catch (e) { return setStatus(e.message, true); }
   const passes = p.passes.map(a => a.map(x => x === '@OUT' ? target : x));
   $('result').style.display = 'none';
   setStatus('Starting…');
   try { await api('/api/run', null, JSON.stringify({ passes, output: target, total: p.total })); }
-  catch (e) { return setStatus(e.message, true); }
+  catch (e) { return setStatus(/part of the path|denied|not ready/i.test(e.message) ? `Can't save to ${outDir()}. Pick another folder with Change…` : e.message, true); }
   lastOut = target;
   lock(true);
   const t0 = Date.now();
   const tick = async () => {
     let r;
-    try { r = await api('/api/progress'); } catch { r = { state: 'running', done: 0, total: 1 }; }
+    r = await progress();
     const f = r.total ? Math.min(1, r.done / r.total) : 0;
     $('prog').firstElementChild.style.width = (f * 100).toFixed(1) + '%';
     if (r.state === 'running') {
@@ -708,6 +736,7 @@ async function exportIt() {
       return;
     }
     lock(false);
+    render();
     if (r.state === 'done') {
       setStatus('');
       const before = src.size * clipDur() / src.dur;
@@ -716,7 +745,6 @@ async function exportIt() {
       $('result').style.display = 'flex';
     } else if (r.state === 'cancelled') setStatus('Cancelled.');
     else setStatus('Export failed:\n' + r.error, true);
-    render();
   };
   tick();
 }
@@ -814,21 +842,23 @@ async function xLookup(text) {
 async function linkDownload(endpoint, url, name, kind, secs) {
   $('xDlg').style.display = 'none';
   // "Make GIF" keeps the MP4 in temp; only the GIF lands in your folder.
-  const target = (await api('/api/unique', { path: (kind === 'gif' ? tempDir : xDir()) + '\\' + name + '.mp4' })).path;
+  let target;
+  try { target = (await api('/api/unique', { path: (kind === 'gif' ? tempDir : xDir()) + '\\' + name + '.mp4' })).path; }
+  catch (e) { return setStatus(e.message, true); }
   try { await api(endpoint, null, JSON.stringify({ url, output: target })); }
   catch (e) { return setStatus(e.message, true); }
   lock(true);
   $('result').style.display = 'none';
   let r;
   for (;;) {
-    try { r = await api('/api/progress'); } catch { r = { state: 'running', done: 0, total: 0 }; }
+    r = await progress();
     $('prog').firstElementChild.style.width = (r.total ? r.done / r.total * 100 : 0).toFixed(1) + '%';
     if (r.state !== 'running') break;
     setStatus(`Downloading… ${mb(r.done)}` + (r.total ? ` of ${mb(r.total)}` : ''));
     await new Promise(res => setTimeout(res, 400));
   }
   lock(false);
-  if (r.state !== 'done') { setStatus(r.state === 'cancelled' ? 'Cancelled.' : r.error, r.state === 'error'); return render(); }
+  if (r.state !== 'done') { render(); return setStatus(r.state === 'cancelled' ? 'Cancelled.' : r.error, r.state === 'error'); }
   await load(target, kind === 'gif', true);
   if (kind === 'gif') {
     S.mode = 'gif'; persist(); render();
@@ -852,6 +882,12 @@ addEventListener('paste', e => {
   if (LINK_RE.test(t)) { e.preventDefault(); $('xUrl').value = t.trim(); linkLookup(t); }
 });
 addEventListener('keydown', e => { if (e.key === 'Escape') $('xDlg').style.display = 'none'; });
+
+addEventListener('unhandledrejection', e => {
+  const msg = (e.reason && e.reason.message) || String(e.reason);
+  setStatus(msg, true);
+  e.preventDefault();
+});
 
 // ---------- Start ----------
 (async () => {
