@@ -10,13 +10,14 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 static class App
 {
-    static string DataDir, SettingsFile, PortFile, TempDir, Ffmpeg, Ffprobe, Token, ExeDir;
+    static string DataDir, SettingsFile, PortFile, TempDir, Ffmpeg, Ffprobe, Token, ExeDir, YtDlp, Node;
     static int Port;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static readonly object Gate = new object();
@@ -140,6 +141,12 @@ static class App
                 foreach (var f in Directory.GetFiles(d, "ffmpeg.exe", SearchOption.AllDirectories)) dirs.Add(Path.GetDirectoryName(f));
         }
         catch { }
+        try
+        {
+            var pk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\WinGet\Packages");
+            foreach (var d in Directory.GetDirectories(pk, "yt-dlp*")) dirs.Add(d);
+        }
+        catch { }
         foreach (var d in dirs)
         {
             try
@@ -147,7 +154,11 @@ static class App
                 if (d.Trim() == "") continue;
                 var f = Path.Combine(d.Trim(), "ffmpeg.exe");
                 var p = Path.Combine(d.Trim(), "ffprobe.exe");
-                if (File.Exists(f) && File.Exists(p)) { Ffmpeg = f; Ffprobe = p; return; }
+                if (Ffmpeg == null && File.Exists(f) && File.Exists(p)) { Ffmpeg = f; Ffprobe = p; }
+                var y = Path.Combine(d.Trim(), "yt-dlp.exe");
+                if (YtDlp == null && File.Exists(y)) YtDlp = y;
+                var n = Path.Combine(d.Trim(), "node.exe");
+                if (Node == null && File.Exists(n)) Node = n;
             }
             catch { }
         }
@@ -174,6 +185,7 @@ static class App
                     SendJson(res, new
                     {
                         ffmpeg = Ffmpeg != null,
+                        ytdlp = YtDlp != null,
                         videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
                         downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
                         temp = TempDir,
@@ -279,6 +291,17 @@ static class App
                         return;
                     }
                 case "/api/fetch": Fetch(Body(req)); SendJson(res, new { ok = true }); return;
+                case "/api/linkinfo":
+                    {
+                        if (YtDlp == null) throw new Exception("yt-dlp not found. Install it with: winget install yt-dlp.yt-dlp");
+                        var a = YtArgs();
+                        a.AddRange(new[] { "--skip-download", "--print", "%(.{title,duration,uploader,thumbnail,extractor_key,id,width,height})j", "--", q["url"] });
+                        var outp = RunCapture(YtDlp, a.ToArray()).Trim();
+                        if (!outp.StartsWith("{")) throw new Exception("Couldn't read that link. It may be private, removed, or not a video.");
+                        SendBytes(res, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(outp));
+                        return;
+                    }
+                case "/api/ytdl": YtDownload(Body(req)); SendJson(res, new { ok = true }); return;
             }
             res.StatusCode = 404; res.Close();
         }
@@ -602,6 +625,90 @@ static class App
             {
                 try { File.Delete(output); } catch { }
                 lock (Gate) { JobState = "error"; JobError = "Download failed: " + e.Message; }
+            }
+        }) { IsBackground = true }.Start();
+    }
+
+    static List<string> YtArgs()
+    {
+        var a = new List<string> { "--no-playlist", "--no-warnings", "--newline", "--no-colors" };
+        // YouTube needs a JavaScript runtime for its player checks; node works if installed.
+        if (Node != null) { a.Add("--js-runtimes"); a.Add("node:" + Node); }
+        if (Ffmpeg != null) { a.Add("--ffmpeg-location"); a.Add(Path.GetDirectoryName(Ffmpeg)); }
+        return a;
+    }
+
+    // Body: { url, output }. Downloads with yt-dlp (YouTube, TikTok, ...): H.264 up to 1080p so it previews and edits everywhere.
+    static void YtDownload(string body)
+    {
+        if (YtDlp == null) throw new Exception("yt-dlp not found. Install it with: winget install yt-dlp.yt-dlp");
+        var spec = Json.Deserialize<Dictionary<string, object>>(body);
+        string url = (string)spec["url"], output = (string)spec["output"];
+        if (!Regex.IsMatch(url, "^https?://", RegexOptions.IgnoreCase)) throw new Exception("Not a link");
+        lock (Gate)
+        {
+            if (JobState == "running") throw new Exception("Busy");
+            JobState = "running"; JobError = ""; JobOut = output; JobDone = 0; JobTotal = 0; JobCancel = false;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(output));
+        var a = YtArgs();
+        a.AddRange(new[] {
+            "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1]/bv*[height<=1080]+ba/b",
+            "--merge-output-format", "mp4", "--remux-video", "mp4",
+            "--progress-template", "download:P %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s",
+            "-o", output.Replace("%", "%%"), "--", url });
+        new Thread(() =>
+        {
+            var tail = new Queue<string>();
+            try
+            {
+                var p = new Process
+                {
+                    StartInfo = new ProcessStartInfo(YtDlp, Join(a))
+                    {
+                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+                        RedirectStandardError = true, WorkingDirectory = TempDir
+                    }
+                };
+                double baseBytes = 0, lastDone = 0, lastTotal = 0;
+                DataReceivedEventHandler onLine = (s, e) =>
+                {
+                    if (e.Data == null) return;
+                    if (e.Data.StartsWith("P "))
+                    {
+                        var parts = e.Data.Split(' ');
+                        double d, t;
+                        if (parts.Length < 3 || !double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d)) return;
+                        double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out t);
+                        // Video and audio download one after the other: keep a running total.
+                        if (d < lastDone) baseBytes += lastTotal;
+                        lastDone = d; lastTotal = Math.Max(t, d);
+                        JobDone = baseBytes + d; JobTotal = baseBytes + lastTotal;
+                        return;
+                    }
+                    lock (tail) { tail.Enqueue(e.Data); if (tail.Count > 8) tail.Dequeue(); }
+                };
+                p.OutputDataReceived += onLine;
+                p.ErrorDataReceived += onLine;
+                lock (Gate) Job = p;
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+                if (JobCancel) throw new OperationCanceledException();
+                if (p.ExitCode != 0 || !File.Exists(output))
+                    lock (tail) throw new Exception(string.Join("\n", tail.Where(l => l.Contains("ERROR")).DefaultIfEmpty(tail.LastOrDefault() ?? "unknown error").ToArray()));
+                lock (Gate) { JobTotal = JobDone; JobState = "done"; Job = null; }
+            }
+            catch (OperationCanceledException)
+            {
+                try { File.Delete(output); } catch { }
+                lock (Gate) { JobState = "cancelled"; Job = null; }
+            }
+            catch (Exception e)
+            {
+                try { File.Delete(output); } catch { }
+                lock (Gate) { JobState = "error"; JobError = "Download failed: " + e.Message; Job = null; }
             }
         }) { IsBackground = true }.Start();
     }

@@ -5,9 +5,11 @@ Small Windows app to trim videos, shrink them to a target size, and make GIFs.
 - **Video:** fit a size (8, 10, 25, 50, 100 MB or custom; two-pass x264 so it lands under the size),
   best quality (CRF), or trim only (no re-encode, instant). Resolution "Auto" picks a height that suits the bitrate.
 - **GIF:** width, fps, colors, speed, dither, loop, boomerang. Uses ffmpeg palettegen/paletteuse.
-- **X / Twitter:** paste a post link (`Ctrl+V` anywhere, or the box at the top). Pick "Save video" for the
-  best-quality MP4, or "Make GIF" to turn it into a real GIF with the GIF settings. Works for public posts,
-  no login. Saves to your remembered folder, else Downloads.
+- **Links (X, YouTube, TikTok):** paste a link (`Ctrl+V` anywhere, or the box at the top). Pick "Save video"
+  for the best MP4 (H.264, up to 1080p), or "Make GIF" to turn it into a real GIF with the GIF settings.
+  Clips up to 20 s convert at once; longer ones open for trimming first. Public videos only, no login.
+  Saves to your remembered folder, else Downloads. X uses X's public embed data; YouTube and TikTok need
+  yt-dlp (`winget install yt-dlp.yt-dlp`), and YouTube also uses Node.js if it is installed.
 - **Trim:** drag the handles, press `I` / `O` at the playhead, or type times. `Space` play, `P` play selection,
   `←`/`→` step 1 s (`Shift` for one frame), `Enter` export, `Ctrl+O` open.
 - **Saving:** goes next to the original video. Pick another folder with "Change…" and Clipper remembers it
@@ -16,6 +18,7 @@ Small Windows app to trim videos, shrink them to a target size, and make GIFs.
 ## Run
 
 Needs ffmpeg: `winget install Gyan.FFmpeg`, or put `ffmpeg.exe` and `ffprobe.exe` next to `Clipper.exe`.
+For YouTube and TikTok links also `winget install yt-dlp.yt-dlp` (or `yt-dlp.exe` next to `Clipper.exe`).
 
 ```powershell
 .\build.ps1

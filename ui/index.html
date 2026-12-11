@@ -113,7 +113,7 @@
 <header>
   <img class="logo" src="/icon.png" alt=""><b>Clipper</b>
   <span id="fileName"></span>
-  <form id="xForm"><input type="text" id="xUrl" placeholder="Paste an X / Twitter link" spellcheck="false"><button id="xGo">Get</button></form>
+  <form id="xForm"><input type="text" id="xUrl" placeholder="Paste a link: X, YouTube, TikTok" spellcheck="false"><button id="xGo">Get</button></form>
   <button id="openBtn" title="Ctrl+O">Open video</button>
 </header>
 
@@ -123,7 +123,7 @@
       <div>
         <div class="bigicon">🎬</div>
         <h2>Drop a video here</h2>
-        <p>or click to browse. Trim it, shrink it, or turn it into a GIF.<br>Got an X / Twitter link? Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere.</p>
+        <p>or click to browse. Trim it, shrink it, or turn it into a GIF.<br>Got an X, YouTube or TikTok link? Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere.</p>
         <button class="primary">Open video</button>
       </div>
     </div>
@@ -294,7 +294,7 @@
 
 <div id="xDlg">
   <div class="card">
-    <h3>Download from X</h3>
+    <h3 id="xTitle">Download</h3>
     <div class="who" id="xWho"></div>
     <div id="xList"></div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px">
@@ -727,11 +727,50 @@ $('reopenBtn').onclick = () => load(lastOut, false);
 
 // ---------- X / Twitter download ----------
 // Saves to your remembered folder if you picked one, else Downloads.
-let downloadsDir = '', tempDir = '', xPost = null;
+let downloadsDir = '', tempDir = '', xPost = null, hasYtDlp = false;
 const X_RE = /(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)\/(?:[^/]+|i(?:\/web)?)\/status(?:es)?\/(\d+)/i;
 const xDir = () => S.saveDir || downloadsDir;
 // Same token X's own embed code sends.
 const xToken = id => ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+
+const YT_RE = /^https?:\/\/(?:[\w-]+\.)?(?:youtube\.com|youtu\.be|tiktok\.com)\/\S+/i;
+const LINK_RE = new RegExp(X_RE.source + '|' + YT_RE.source.slice(1), 'i');
+const cleanName = t => String(t || 'video').replace(/[<>:"/\\|?*\x00-\x1f#]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim() || 'video';
+
+// YouTube, TikTok and anything else yt-dlp knows.
+async function ytLookup(url) {
+  if (!hasYtDlp) return setStatus('YouTube and TikTok need yt-dlp. Install it with: winget install yt-dlp.yt-dlp, then restart Clipper.', true);
+  if (busy) return;
+  setStatus('Looking up the video…');
+  let info;
+  try { info = await api('/api/linkinfo', { url }); }
+  catch (e) { return setStatus(e.message, true); }
+  setStatus('');
+  const site = info.extractor_key === 'TikTok' ? 'TikTok' : info.extractor_key && info.extractor_key.startsWith('Youtube') ? 'YouTube' : info.extractor_key || 'the web';
+  const name = site === 'TikTok' ? cleanName(`${info.uploader || 'tiktok'}-${info.id}`) : cleanName(info.title);
+  $('xTitle').textContent = 'Download from ' + site;
+  $('xWho').textContent = (info.uploader ? info.uploader + ' · ' : '') + (info.title || '');
+  $('xWhere').textContent = 'Saves to ' + xDir();
+  $('xList').innerHTML = '';
+  const row = document.createElement('div');
+  row.className = 'xItem';
+  row.innerHTML = `<img alt=""><div class="meta"><b>Video</b><span></span></div>
+    <div class="acts"><button class="primary" data-k="mp4">Save video</button><button data-k="gif">Make GIF</button></div>`;
+  row.querySelector('img').src = info.thumbnail || '';
+  row.querySelector('span').textContent = [info.duration && fmt(info.duration, false), 'best H.264 up to 1080p'].filter(Boolean).join(' · ');
+  row.querySelectorAll('button').forEach(b => b.onclick = () =>
+    linkDownload('/api/ytdl', url, name, b.dataset.k, info.duration || 0));
+  $('xList').append(row);
+  $('xDlg').style.display = 'grid';
+}
+
+function linkLookup(text) {
+  text = String(text).trim();
+  if (X_RE.test(text) || /^\d{8,20}$/.test(text)) return xLookup(text);
+  const m = text.match(YT_RE);
+  if (m) return ytLookup(m[0]);
+  setStatus("That isn't an X, YouTube or TikTok link.", true);
+}
 
 async function xLookup(text) {
   const m = String(text).match(X_RE) || String(text).trim().match(/^(\d{8,20})$/);
@@ -748,6 +787,7 @@ async function xLookup(text) {
   if (!media.length && q) (q.mediaDetails || []).filter(d => d.type === 'video' || d.type === 'animated_gif').forEach(d => media.push(d));
   if (!media.length) return setStatus('No video or GIF in that post.', true);
   setStatus('');
+  $('xTitle').textContent = 'Download from X';
   xPost = { id, user: (post.user || {}).screen_name || 'x', media };
   $('xWho').textContent = '@' + xPost.user + (post.text ? ' · ' + post.text.replace(/https:\/\/t\.co\/\S+/g, '').trim() : '');
   $('xWhere').textContent = 'Saves to ' + xDir();
@@ -764,18 +804,18 @@ async function xLookup(text) {
     row.querySelector('img').src = d.media_url_https || '';
     row.querySelector('b').textContent = d.type === 'animated_gif' ? 'GIF' : 'Video' + (media.length > 1 ? ' ' + (i + 1) : '');
     row.querySelector('span').textContent = [o.width && `${o.width}×${o.height}`, secs && fmt(secs, false)].filter(Boolean).join(' · ');
-    row.querySelectorAll('button').forEach(b => b.onclick = () => xDownload(best.url, i, b.dataset.k));
+    row.querySelectorAll('button').forEach(b => b.onclick = () =>
+      linkDownload('/api/fetch', best.url, `${xPost.user}-${xPost.id}` + (media.length > 1 ? `-${i + 1}` : ''), b.dataset.k, secs));
     $('xList').append(row);
   });
   $('xDlg').style.display = 'grid';
 }
 
-async function xDownload(url, i, kind) {
+async function linkDownload(endpoint, url, name, kind, secs) {
   $('xDlg').style.display = 'none';
-  const name = `${xPost.user}-${xPost.id}` + (xPost.media.length > 1 ? `-${i + 1}` : '');
   // "Make GIF" keeps the MP4 in temp; only the GIF lands in your folder.
   const target = (await api('/api/unique', { path: (kind === 'gif' ? tempDir : xDir()) + '\\' + name + '.mp4' })).path;
-  try { await api('/api/fetch', null, JSON.stringify({ url, output: target })); }
+  try { await api(endpoint, null, JSON.stringify({ url, output: target })); }
   catch (e) { return setStatus(e.message, true); }
   lock(true);
   $('result').style.display = 'none';
@@ -790,7 +830,12 @@ async function xDownload(url, i, kind) {
   lock(false);
   if (r.state !== 'done') { setStatus(r.state === 'cancelled' ? 'Cancelled.' : r.error, r.state === 'error'); return render(); }
   await load(target, kind === 'gif', true);
-  if (kind === 'gif') { S.mode = 'gif'; persist(); render(); exportIt(); }
+  if (kind === 'gif') {
+    S.mode = 'gif'; persist(); render();
+    // Short clips go straight to GIF; long ones wait for a trim first.
+    if (src && src.dur <= 20) exportIt();
+    else setStatus('Long video: drag the handles to the part you want, then press Export.');
+  }
   else {
     lastOut = target;
     $('resultText').textContent = `✓ Saved ${basename(target)} · ${mb(r.size)}`;
@@ -798,13 +843,13 @@ async function xDownload(url, i, kind) {
   }
 }
 
-$('xForm').onsubmit = e => { e.preventDefault(); xLookup($('xUrl').value); };
+$('xForm').onsubmit = e => { e.preventDefault(); linkLookup($('xUrl').value); };
 $('xClose').onclick = () => { $('xDlg').style.display = 'none'; };
 $('xDlg').onclick = e => { if (e.target.id === 'xDlg') $('xDlg').style.display = 'none'; };
 addEventListener('paste', e => {
   if (e.target.tagName === 'INPUT' && e.target.id !== 'xUrl') return;
   const t = e.clipboardData.getData('text');
-  if (X_RE.test(t)) { e.preventDefault(); $('xUrl').value = t.trim(); xLookup(t); }
+  if (LINK_RE.test(t)) { e.preventDefault(); $('xUrl').value = t.trim(); linkLookup(t); }
 });
 addEventListener('keydown', e => { if (e.key === 'Escape') $('xDlg').style.display = 'none'; });
 
@@ -812,6 +857,7 @@ addEventListener('keydown', e => { if (e.key === 'Escape') $('xDlg').style.displ
 (async () => {
   const init = await api('/api/init');
   hasFfmpeg = init.ffmpeg;
+  hasYtDlp = init.ytdlp;
   videosDir = init.videos;
   downloadsDir = init.downloads;
   tempDir = init.temp;
